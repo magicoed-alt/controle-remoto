@@ -1,0 +1,32 @@
+name: Build Controle Remoto
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versão
+        id: v
+        run: echo "ver=$(grep -m1 'APP_VERSION = ' ControleRemoto.swift | sed 's/.*"\(.*\)".*/\1/')" >> $GITHUB_OUTPUT
+      - name: Compilar (Apple Silicon + Intel)
+        run: |
+          APP="Controle Remoto.app"
+          mkdir -p "$APP/Contents/MacOS"
+          swiftc -O -target arm64-apple-macos12 ControleRemoto.swift -o arm64
+          swiftc -O -target x86_64-apple-macos12 ControleRemoto.swift -o x86
+          lipo -create arm64 x86 -output "$APP/Contents/MacOS/ControleRemoto"
+          sed "s/__VER__/${{ steps.v.outputs.ver }}/g" Info.plist > "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          ditto -c -k --keepParent "$APP" "Controle-Remoto-${{ steps.v.outputs.ver }}.zip"
+      - name: Publicar
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.ver }}
+          name: Controle Remoto ${{ steps.v.outputs.ver }}
+          files: Controle-Remoto-${{ steps.v.outputs.ver }}.zip
+          make_latest: true
