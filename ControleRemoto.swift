@@ -6,8 +6,9 @@
 import Cocoa
 import CryptoKit
 import ApplicationServices
+import IOKit.hid
 
-let APP_VERSION = "1.1"
+let APP_VERSION = "1.2"
 
 enum Direction { case next, previous }
 
@@ -148,6 +149,103 @@ func act(_ d: Direction) {
 
 // MARK: - Captura das teclas de volume
 
+// MARK: - Identificar o controle pelo hardware (IOHID)
+// O teclado do Mac e o controle mandam a mesma tecla de volume. Para separar os dois,
+// o app escuta os dispositivos USB/Bluetooth: quando o volume vem do CONTROLE, ele age;
+// quando vem do teclado, o volume do Mac funciona normalmente.
+
+let MARCA_REPOST: Int64 = 0xED42
+var pausado = defaults.bool(forKey: "pausado")
+var aprendendo = false
+var ultimoToqueControle: TimeInterval = 0
+var nomeControle: String = defaults.string(forKey: "remoteName") ?? ""
+var idControle: String = defaults.string(forKey: "remoteID") ?? ""
+var hidManager: IOHIDManager?
+
+func propString(_ d: IOHIDDevice, _ k: String) -> String {
+    (IOHIDDeviceGetProperty(d, k as CFString) as? String) ?? ""
+}
+func propInt(_ d: IOHIDDevice, _ k: String) -> Int {
+    (IOHIDDeviceGetProperty(d, k as CFString) as? Int) ?? 0
+}
+func idDe(_ d: IOHIDDevice) -> String {
+    "\(propInt(d, kIOHIDVendorIDKey)):\(propInt(d, kIOHIDProductIDKey)):\(propString(d, kIOHIDProductKey))"
+}
+
+// Sem controle escolhido: aceita o primeiro dispositivo Bluetooth que não seja teclado
+func pareceControle(_ d: IOHIDDevice) -> Bool {
+    let nome = propString(d, kIOHIDProductKey).lowercased()
+    let transp = propString(d, kIOHIDTransportKey).lowercased()
+    if propInt(d, kIOHIDBuiltInKey) == 1 { return false }
+    for palavra in ["keyboard", "teclado", "magic", "internal", "apple"] where nome.contains(palavra) { return false }
+    return transp.contains("bluetooth")
+}
+
+let hidCallback: IOHIDValueCallback = { _, _, _, value in
+    let el = IOHIDValueGetElement(value)
+    guard IOHIDElementGetUsagePage(el) == 0x0C else { return }        // página de mídia
+    let usage = IOHIDElementGetUsage(el)
+    guard usage == 0xE9 || usage == 0xEA else { return }               // volume + / −
+    guard IOHIDValueGetIntegerValue(value) == 1 else { return }        // só ao apertar
+    let dev = IOHIDElementGetDevice(el)
+    let id = idDe(dev)
+
+    if aprendendo || idControle.isEmpty {
+        if aprendendo || pareceControle(dev) {
+            aprendendo = false
+            idControle = id
+            nomeControle = propString(dev, kIOHIDProductKey)
+            defaults.set(idControle, forKey: "remoteID")
+            defaults.set(nomeControle, forKey: "remoteName")
+            NSSound(named: "Glass")?.play()
+            appDelegate?.refreshMenu()
+        }
+    }
+    guard id == idControle, !pausado else { return }
+    ultimoToqueControle = ProcessInfo.processInfo.systemUptime
+    act(usage == 0xE9 ? .next : .previous)
+}
+
+func iniciarHID() {
+    let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+    let filtros: [[String: Int]] = [
+        [kIOHIDDeviceUsagePageKey: 0x0C, kIOHIDDeviceUsageKey: 0x01],   // controles de mídia
+        [kIOHIDDeviceUsagePageKey: 0x01, kIOHIDDeviceUsageKey: 0x06],   // teclados
+    ]
+    IOHIDManagerSetDeviceMatchingMultiple(m, filtros as CFArray)
+    IOHIDManagerRegisterInputValueCallback(m, hidCallback, nil)
+    IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+    IOHIDManagerOpen(m, IOOptionBits(kIOHIDOptionsTypeNone))
+    hidManager = m
+}
+
+// Teclas de volume seguradas por um instante, até saber se vieram do controle
+var retidas: [(data1: Int, t: TimeInterval)] = []
+
+func repostar(_ data1: Int) {
+    guard let ns = NSEvent.otherEvent(with: .systemDefined, location: .zero,
+                                      modifierFlags: NSEvent.ModifierFlags(rawValue: 0xA00),
+                                      timestamp: 0, windowNumber: 0, context: nil,
+                                      subtype: 8, data1: data1, data2: -1),
+          let cg = ns.cgEvent else { return }
+    cg.setIntegerValueField(.eventSourceUserData, value: MARCA_REPOST)
+    cg.post(tap: .cghidEventTap)
+}
+
+func decidirRetidas() {
+    let agora = ProcessInfo.processInfo.systemUptime
+    var resto: [(data1: Int, t: TimeInterval)] = []
+    for r in retidas {
+        if agora - r.t < 0.08 { resto.append(r); continue }
+        // Veio do controle? Então descarta (o controle já agiu). Senão, devolve ao Mac.
+        if abs(ultimoToqueControle - r.t) > 0.4 { repostar(r.data1) }
+    }
+    retidas = resto
+    if !retidas.isEmpty {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { decidirRetidas() }
+    }
+}
+
 let tapCallback: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let t = tapRef { CGEvent.tapEnable(tap: t, enable: true) }
@@ -166,19 +264,19 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
         return Unmanaged.passUnretained(event)
     }
 
-    // Teclas de mídia (system defined, subtype 8)
+    // Teclas de volume
     if type.rawValue == 14, let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 {
-        let data1 = ns.data1
-        let keyCode = (data1 & 0xFFFF0000) >> 16
-        let flags = data1 & 0x0000FFFF
-        let isDown = ((flags & 0xFF00) >> 8) == 0xA
-        let isRepeat = (flags & 0x1) == 1
-
-        if keyCode == 0 || keyCode == 1 { // volume + / volume −
-            if isDown && !isRepeat {
-                act(keyCode == 0 ? .next : .previous)
-            }
-            return nil // não deixa mudar o volume do Mac
+        if event.getIntegerValueField(.eventSourceUserData) == MARCA_REPOST {
+            return Unmanaged.passUnretained(event)      // é uma tecla do teclado que devolvemos
+        }
+        let keyCode = (ns.data1 & 0xFFFF0000) >> 16
+        if (keyCode == 0 || keyCode == 1) && !pausado {
+            let agora = ProcessInfo.processInfo.systemUptime
+            if agora - ultimoToqueControle < 0.4 { return nil }   // já sabemos que é o controle
+            let vazia = retidas.isEmpty
+            retidas.append((ns.data1, agora))
+            if vazia { DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { decidirRetidas() } }
+            return nil
         }
     }
     return Unmanaged.passUnretained(event)
@@ -192,6 +290,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var obsItem = NSMenuItem()
     var tapItem = NSMenuItem()
     var obsStatusItem = NSMenuItem()
+    var remoteItem = NSMenuItem()
+    var pauseItem = NSMenuItem()
     var retryTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -208,6 +308,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         tapItem.target = self
         menu.addItem(tapItem)
+        remoteItem = NSMenuItem(title: "", action: #selector(learnRemote), keyEquivalent: "")
+        remoteItem.target = self
+        menu.addItem(remoteItem)
+        pauseItem = NSMenuItem(title: "Pausar controle", action: #selector(togglePause), keyEquivalent: "")
+        pauseItem.target = self
+        menu.addItem(pauseItem)
         menu.addItem(obsStatusItem)
         let pw = NSMenuItem(title: "Senha do OBS…", action: #selector(askPassword), keyEquivalent: "")
         pw.target = self
@@ -224,6 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         refreshMenu()
         obs.connect()
+        iniciarHID()
 
         // Pede as permissões e tenta ligar a captura (repete até conseguir)
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -269,6 +376,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tapItem.action = #selector(openPrivacy)
         }
         obsStatusItem.title = obs.ready ? "OBS: conectado ✓" : "OBS: não conectado"
+        if aprendendo {
+            remoteItem.title = "Aperte agora o botão do controle…"
+        } else if idControle.isEmpty {
+            remoteItem.title = "Controle: aperte o botão dele uma vez para reconhecer"
+        } else {
+            let n = nomeControle.isEmpty ? "reconhecido" : nomeControle
+            remoteItem.title = "Controle: \(n) ✓  (clique para trocar)"
+        }
+        pauseItem.state = pausado ? .on : .off
+        if pausado { statusItem.button?.title = " pausado" }
+    }
+
+    @objc func learnRemote() {
+        aprendendo = true
+        refreshMenu()
+    }
+
+    @objc func togglePause() {
+        pausado.toggle()
+        defaults.set(pausado, forKey: "pausado")
+        retidas.forEach { repostar($0.data1) }
+        retidas = []
+        refreshMenu()
     }
 
     @objc func setPPT() { mode = "ppt" }
