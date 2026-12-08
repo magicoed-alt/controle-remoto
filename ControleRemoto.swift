@@ -8,7 +8,7 @@ import CryptoKit
 import ApplicationServices
 import IOKit.hid
 
-let APP_VERSION = "1.2"
+let APP_VERSION = "1.3"
 
 enum Direction { case next, previous }
 
