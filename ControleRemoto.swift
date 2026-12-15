@@ -8,7 +8,7 @@ import CryptoKit
 import ApplicationServices
 import IOKit.hid
 
-let APP_VERSION = "1.4"
+let APP_VERSION = "1.5"
 
 enum Direction { case next, previous }
 
@@ -37,10 +37,19 @@ var teclaSlide: String = defaults.string(forKey: "teclaSlide") ?? "seta"
 
 func pressKey(_ code: CGKeyCode) {
     let src = CGEventSource(stateID: .hidSystemState)
-    CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)?.post(tap: .cghidEventTap)
+    // Setas e Page Up/Down de um teclado real vêm marcadas como "teclado numérico + função".
+    // Sem essas marcas, alguns programas (ex.: PowerPoint) tratam a tecla de outro jeito.
+    var flags: CGEventFlags = []
+    if (123...126).contains(code) { flags = [.maskNumericPad, .maskSecondaryFn] }
+    if code == 116 || code == 121 { flags = [.maskSecondaryFn] }
+    let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)
+    down?.flags = flags
+    down?.post(tap: .cghidEventTap)
     // Segura a tecla por um instante, como um dedo de verdade
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-        CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)?.post(tap: .cghidEventTap)
+        let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
+        up?.flags = flags
+        up?.post(tap: .cghidEventTap)
     }
 }
 
