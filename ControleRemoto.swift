@@ -8,7 +8,7 @@ import CryptoKit
 import ApplicationServices
 import IOKit.hid
 
-let APP_VERSION = "1.3"
+let APP_VERSION = "1.4"
 
 enum Direction { case next, previous }
 
@@ -25,14 +25,28 @@ var mode: String = defaults.string(forKey: "mode") ?? "ppt" {
 
 // MARK: - Slides
 
+// Tecla que o controle manda para o PowerPoint/Keynote (escolhida no menu)
+// (nome no menu, tecla para avançar, tecla para voltar)
+let teclasSlide: [(id: String, nome: String, avancar: CGKeyCode, voltar: CGKeyCode)] = [
+    ("seta",  "Seta → / ←",            124, 123),
+    ("espaco","Barra de espaço",        49, 123),
+    ("enter", "Enter (Return)",         36, 123),
+    ("page",  "Page Down / Page Up",   121, 116),
+]
+var teclaSlide: String = defaults.string(forKey: "teclaSlide") ?? "seta"
+
 func pressKey(_ code: CGKeyCode) {
     let src = CGEventSource(stateID: .hidSystemState)
     CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)?.post(tap: .cghidEventTap)
-    CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)?.post(tap: .cghidEventTap)
+    // Segura a tecla por um instante, como um dedo de verdade
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+        CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)?.post(tap: .cghidEventTap)
+    }
 }
 
 func slide(_ d: Direction) {
-    pressKey(d == .next ? 124 : 123) // seta direita / esquerda
+    let t = teclasSlide.first { $0.id == teclaSlide } ?? teclasSlide[0]
+    pressKey(d == .next ? t.avancar : t.voltar)
 }
 
 // MARK: - OBS (obs-websocket v5)
@@ -292,6 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var obsStatusItem = NSMenuItem()
     var remoteItem = NSMenuItem()
     var pauseItem = NSMenuItem()
+    var teclaItens: [NSMenuItem] = []
     var retryTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -305,6 +320,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tapItem = NSMenuItem(title: "", action: #selector(openPrivacy), keyEquivalent: "")
         obsStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         for i in [pptItem, obsItem] { i.target = self; menu.addItem(i) }
+        let teclaMenu = NSMenu()
+        for (n, t) in teclasSlide.enumerated() {
+            let it = NSMenuItem(title: t.nome, action: #selector(escolherTecla(_:)), keyEquivalent: "")
+            it.target = self
+            it.tag = n
+            teclaMenu.addItem(it)
+            teclaItens.append(it)
+        }
+        let teclaRaiz = NSMenuItem(title: "Tecla que passa o slide", action: nil, keyEquivalent: "")
+        teclaRaiz.submenu = teclaMenu
+        menu.addItem(teclaRaiz)
         menu.addItem(.separator())
         tapItem.target = self
         menu.addItem(tapItem)
@@ -385,7 +411,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             remoteItem.title = "Controle: \(n) ✓  (clique para trocar)"
         }
         pauseItem.state = pausado ? .on : .off
+        for it in teclaItens { it.state = (teclasSlide[it.tag].id == teclaSlide) ? .on : .off }
         if pausado { statusItem.button?.title = " pausado" }
+    }
+
+    @objc func escolherTecla(_ sender: NSMenuItem) {
+        teclaSlide = teclasSlide[sender.tag].id
+        defaults.set(teclaSlide, forKey: "teclaSlide")
+        refreshMenu()
     }
 
     @objc func learnRemote() {
